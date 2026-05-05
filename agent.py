@@ -465,6 +465,97 @@ def format_observation(result: CommandResult) -> str:
 
 ACTION_RE = re.compile(r"<command>\s*(.*?)\s*</command>", re.IGNORECASE | re.DOTALL)
 FINAL_RE = re.compile(r"<final>\s*(.*?)\s*</final>", re.IGNORECASE | re.DOTALL)
+# Direct unified-diff action: model emits a complete patch in one block,
+# applied via `git apply` (3-way fallback for context drift). Producing a
+# single unified diff in one shot avoids whitespace/indentation accidents
+# that creep in when stitching together multiple sed/cat commands.
+PATCH_BLOCK_RE = re.compile(r"<patch>\s*(.*?)\s*</patch>", re.IGNORECASE | re.DOTALL)
+MAX_PATCH_BLOCK_BYTES = 64000
+
+
+def extract_patches(model_text: str) -> List[str]:
+    """Pull every <patch>...</patch> block; tolerate ```diff fencing inside."""
+    out: List[str] = []
+    for match in PATCH_BLOCK_RE.finditer(model_text):
+        body = match.group(1).strip()
+        body = re.sub(r"^```(?:diff|patch)?\s*\n", "", body, count=1)
+        body = re.sub(r"\n```\s*$", "", body, count=1).strip()
+        if body and len(body.encode("utf-8")) <= MAX_PATCH_BLOCK_BYTES:
+            out.append(body)
+    return out
+
+
+@dataclass
+class PatchApplyResult:
+    succeeded: bool
+    method: str
+    error: str = ""
+    files_touched: int = 0
+    lines_added: int = 0
+    lines_removed: int = 0
+
+
+def apply_unified_diff(diff_text: str, repo: Path) -> PatchApplyResult:
+    """Apply a model-emitted unified diff via `git apply`, with graceful fallbacks.
+
+    Try `git apply --check` first so malformed diffs fail fast. Then apply with
+    whitespace-fix; fall back to 3-way merge if context drifted.
+    """
+    if not diff_text.strip():
+        return PatchApplyResult(succeeded=False, method="rejected", error="empty diff body")
+
+    body = diff_text if diff_text.endswith("\n") else diff_text + "\n"
+    diff_path = repo / ".pilot_pending.diff"
+    diff_path.write_text(body, encoding="utf-8")
+
+    flags_to_try = [
+        ["--whitespace=fix"],
+        ["--whitespace=fix", "--3way"],
+        ["--whitespace=fix", "-p0"],
+    ]
+    last_error = ""
+    for flags in flags_to_try:
+        check = subprocess.run(
+            ["git", "apply", "--check", *flags, str(diff_path)],
+            cwd=str(repo),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=20,
+        )
+        if check.returncode != 0:
+            last_error = check.stderr.strip() or check.stdout.strip()
+            continue
+        proc = subprocess.run(
+            ["git", "apply", *flags, str(diff_path)],
+            cwd=str(repo),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode == 0:
+            try:
+                diff_path.unlink()
+            except Exception:
+                pass
+            files_touched = sum(1 for line in body.splitlines() if line.startswith("diff --git "))
+            lines_added = sum(1 for line in body.splitlines() if line.startswith("+") and not line.startswith("+++"))
+            lines_removed = sum(1 for line in body.splitlines() if line.startswith("-") and not line.startswith("---"))
+            return PatchApplyResult(
+                succeeded=True,
+                method="git_apply" if "--3way" not in flags else "git_apply_3way",
+                files_touched=files_touched,
+                lines_added=lines_added,
+                lines_removed=lines_removed,
+            )
+        last_error = proc.stderr.strip() or proc.stdout.strip()
+
+    try:
+        diff_path.unlink()
+    except Exception:
+        pass
+    return PatchApplyResult(succeeded=False, method="rejected", error=last_error[:600])
 
 
 def extract_commands(model_text: str) -> List[str]:
@@ -1300,18 +1391,27 @@ SYSTEM_PROMPT = """You are a coding agent running inside a repository.
 You must fix the issue by editing files in the repo. You have a tight wall-clock
 budget, so make a useful patch quickly instead of exhaustively exploring.
 
-You interact only by issuing bash commands. The environment will run your command
-and return stdout/stderr. Use this exact format when you want to run a command:
+You have THREE action types. Use the right tool for the job:
 
-<command>
-your bash command here
-</command>
+  <command>bash command</command>   — for exploration (grep, sed -n, ls)
+  <patch>unified diff</patch>       — for the FIX itself (preferred)
+  <final>summary</final>            — when done
 
-When you are finished, respond with:
+The <patch> action takes a complete unified diff and applies it via
+`git apply` (with 3-way fallback). It is STRONGLY PREFERRED for the actual
+fix because:
+  1. Producing a unified diff in one shot avoids whitespace and indentation
+     accidents that creep in when you stitch together multiple sed/cat
+     commands. Reviewers prefer one clean diff to a sequence of small edits.
+  2. One <patch> block + one <final> = the entire fix in 1-2 turns. No
+     multi-step bash drift.
+  3. Multi-file fixes go in a single <patch> block with one `diff --git`
+     header per file — easier to review than file-by-file edits.
 
-<final>
-short summary of what you changed
-</final>
+Use <command> ONLY when:
+  - the preloaded files are insufficient and you need to look at one more
+  - you genuinely need to RUN a verification (python -m py_compile,
+    targeted pytest)
 
 Plan-first discipline: before your first <command>, in the SAME response output
 a short <plan> block listing the target files and which acceptance criterion
@@ -1335,6 +1435,40 @@ Discipline:
 - Avoid whitespace-only edits, comment-only edits, blank-line shuffling, import
   reorders, type annotation drive-bys, dead-code removal not asked for by the
   task, defensive checks not asked for by the task, and unrelated refactors.
+
+Things to AVOID adding to your patch unless the issue explicitly asks for
+them. Each is a common reviewer complaint: extra surface area to diff-review,
+often introduces unrelated regressions, and pollutes git blame with changes
+unrelated to the bug:
+
+  ❌ A new docstring on the function you fixed ("now handles X")
+     — review burden, easy to leave inconsistent with future edits
+  ❌ A new # comment above your change explaining what you did
+     — git history already explains; comment rots
+  ❌ A type annotation added because you noticed it was missing
+     — separate concern; do it in its own PR
+  ❌ Renaming a variable because the old name bothered you
+     — unrelated to the bug; fragments diff
+  ❌ Reformatting a line that was technically over 80 cols
+     — formatter's job, not the bug fix's
+  ❌ Reorganizing imports
+     — separate concern; muddies blame
+  ❌ Adding a defensive `if x is None: raise` not asked for
+     — speculative; might mask real bugs
+  ❌ Removing a TODO comment unrelated to the bug
+     — drive-by edit; do it separately
+  ❌ Trailing-comma additions in dict/list literals
+     — formatter's job
+  ❌ Converting `'` to `"` (or vice versa) for "consistency"
+     — formatter's job; not a bug
+  ❌ Adding logging calls or print debugging
+     — leftovers from local debugging; clean before commit
+  ❌ Updating a CHANGELOG you weren't asked to update
+     — release notes are a separate workflow
+
+If you find yourself wanting to add any of these, STOP. They're separate
+concerns from the bug fix. Each one ADDS review burden and risks introducing
+new bugs in code that wasn't asked to change.
 - If the target is unclear, run one or two focused grep/sed -n commands, then
   edit. Do not loop on inspection.
 - Verification: prefer a single targeted check on a touched file
@@ -1584,6 +1718,44 @@ def solve(
 
             commands = extract_commands(response_text)
             final = extract_final(response_text)
+            patches = extract_patches(response_text)
+
+            # Process direct unified-diff <patch> blocks first. Each block is
+            # validated with git apply --check then applied via git apply with
+            # 3-way fallback. Outcomes are appended to observations so the
+            # model sees whether its diff applied cleanly without needing a
+            # separate verification step.
+            if patches:
+                messages.append({"role": "assistant", "content": response_text})
+                patch_observations: List[str] = []
+                for patch_idx, diff_text in enumerate(patches, 1):
+                    apply_result = apply_unified_diff(diff_text, repo)
+                    if apply_result.succeeded:
+                        patch_observations.append(
+                            f"PATCH {patch_idx}/{len(patches)} APPLIED via {apply_result.method}: "
+                            f"{apply_result.files_touched} file(s), "
+                            f"+{apply_result.lines_added}/-{apply_result.lines_removed}"
+                        )
+                        logs.append(
+                            f"\nPATCH_APPLIED ({apply_result.method}): "
+                            f"+{apply_result.lines_added}/-{apply_result.lines_removed} "
+                            f"in {apply_result.files_touched} file(s)"
+                        )
+                    else:
+                        patch_observations.append(
+                            f"PATCH {patch_idx}/{len(patches)} REJECTED: {apply_result.error[:300]}"
+                        )
+                        logs.append(f"\nPATCH_REJECTED: {apply_result.error[:200]}")
+
+                if final is not None and get_patch(repo).strip():
+                    if maybe_queue_refinement(response_text):
+                        continue
+                    logs.append("\nFINAL_SUMMARY:\n" + final)
+                    success = True
+                    break
+
+                messages.append({"role": "user", "content": "\n\n".join(patch_observations)})
+                continue
 
             if not commands:
                 if final is not None:
