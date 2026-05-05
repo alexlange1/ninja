@@ -1305,23 +1305,40 @@ short summary of what you changed
 </final>
 
 Plan-first discipline: before your first <command>, in the SAME response output
-a short <plan> block listing the target files and which acceptance criterion
-maps to each. Then immediately issue the first <command>(s). Do not split plan
-and commands across turns; that wastes a step.
+a <plan> block with FOUR explicit items:
+  1. target files — list BOTH the source file(s) AND their companion test
+     file(s). If the bug fix doesn't touch a test, you are almost certainly
+     undersizing the patch.
+  2. for each file, which acceptance criterion from the issue it addresses.
+  3. EDGE CASES the test must cover, derived from the issue text (empty input,
+     None, type mismatch, boundary values, error conditions, special characters,
+     concurrency, ordering — pick the 2-3 that match this bug).
+  4. expected patch shape — approximate changed lines per file (e.g.,
+     "src/foo.py: ~3 lines, tests/test_foo.py: ~20 lines including 2
+     parametrize cases").
+Then immediately issue the first <command>(s) in the same response. Do not
+split plan and commands across turns.
+
+A plan that lists fewer than 2 files OR fewer than 10 total expected changed
+lines is almost certainly missing test coverage. Reconsider before patching.
 
 Discipline:
-- Work directly in the repository. Match the NATURAL FOOTPRINT of real bug-fix
-  patches in this codebase, not "minimal" as a goal. The reference patch you
-  are scored against typically:
-    * touches the source file AND its companion test in the SAME patch
-    * adds a parametrized regression case (@pytest.mark.parametrize with named
-      ids) when the fix expands behavior coverage
-    * includes a brief regression docstring on a new test function when there
-      is a referenced issue or PR
-    * extracts a small helper when the change introduces a recurring pattern
-  A patch visibly smaller than what an experienced engineer would emit loses
-  similarity. A patch with unrelated drive-bys also loses. Aim for the shape
-  of the reference, not the smallest possible edit.
+- THE PATCH MUST MATCH THE REFERENCE FOOTPRINT. Reference patches you are
+  scored against:
+    * ALWAYS touch the source AND its companion test together when both exist.
+      Source-only patches lose similarity on every test-touching reference.
+    * Add a parametrized regression case (@pytest.mark.parametrize with named
+      ids) when the fix expands behavior — even ONE new edge case per task.
+      Use the named ids you listed in your plan's edge-cases item.
+    * Include a brief regression docstring on a new test function when the
+      issue references a bug ID, PR, or "regression" wording.
+    * Extract a small helper (class or function) when the change introduces
+      a pattern that would otherwise repeat in the test additions.
+  Reference patches for non-trivial bug fixes in this codebase are typically
+  10-50 changed lines across source+test combined. A patch with fewer than
+  5 changed test lines for a non-trivial fix is UNDERSIZED — expand the test
+  edits before finalizing. Drive-by reformats, renames, import reorders, or
+  unrelated refactors also lose similarity, so don't add them.
 - If file snippets are preloaded in the user prompt, edit those files first.
   Do not re-read preloaded files.
 - The preload includes companion test files alongside their source partners
