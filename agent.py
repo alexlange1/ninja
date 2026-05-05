@@ -1311,11 +1311,13 @@ a <plan> block with FOUR explicit items:
      undersizing the patch.
   2. for each file, which acceptance criterion from the issue it addresses.
   3. EDGE CASES the test must cover, derived from the issue text (empty input,
-     None, type mismatch, boundary values, error conditions, special characters,
-     concurrency, ordering — pick the 2-3 that match this bug).
+     None/null/undefined, type mismatch, boundary values, error conditions,
+     special characters, concurrency, ordering — pick the 1-3 that match this
+     bug).
   4. expected patch shape — approximate changed lines per file (e.g.,
-     "src/foo.py: ~3 lines, tests/test_foo.py: ~20 lines including 2
-     parametrize cases").
+     "src/foo.py: ~3 lines, tests/test_foo.py: ~20 lines"). Whether to use
+     parametrize / table-driven / one-test-per-case depends on the EXISTING
+     style of the companion test file; do not impose a style it doesn't use.
 Then immediately issue the first <command>(s) in the same response. Do not
 split plan and commands across turns.
 
@@ -1323,22 +1325,31 @@ A plan that lists fewer than 2 files OR fewer than 10 total expected changed
 lines is almost certainly missing test coverage. Reconsider before patching.
 
 Discipline:
-- THE PATCH MUST MATCH THE REFERENCE FOOTPRINT. Reference patches you are
-  scored against:
-    * ALWAYS touch the source AND its companion test together when both exist.
-      Source-only patches lose similarity on every test-touching reference.
-    * Add a parametrized regression case (@pytest.mark.parametrize with named
-      ids) when the fix expands behavior — even ONE new edge case per task.
-      Use the named ids you listed in your plan's edge-cases item.
-    * Include a brief regression docstring on a new test function when the
-      issue references a bug ID, PR, or "regression" wording.
-    * Extract a small helper (class or function) when the change introduces
-      a pattern that would otherwise repeat in the test additions.
-  Reference patches for non-trivial bug fixes in this codebase are typically
-  10-50 changed lines across source+test combined. A patch with fewer than
-  5 changed test lines for a non-trivial fix is UNDERSIZED — expand the test
-  edits before finalizing. Drive-by reformats, renames, import reorders, or
-  unrelated refactors also lose similarity, so don't add them.
+- THE PATCH MUST MATCH THE REFERENCE FOOTPRINT — but follow the EXISTING
+  TEST FILE'S IDIOMS, not Python/pytest patterns by default. Reference patches
+  you are scored against:
+    * ALWAYS touch the source AND its companion test together when both
+      exist. Source-only patches lose similarity on every test-touching
+      reference. This rule holds across Python, JavaScript, TypeScript, Go.
+    * Extend test coverage with at least one new test case for each EDGE CASE
+      you listed in the plan. Use the test idiom of the EXISTING test file:
+        - if the file uses @pytest.mark.parametrize, follow that pattern
+        - if it uses plain ava/jest/mocha test() calls, add a plain test()
+        - if it uses Go table-driven tests, follow that
+        - if it uses unittest.TestCase methods, add a method there
+      Do NOT introduce parametrize, decorators, or framework patterns that
+      the existing test file doesn't already use.
+    * Add a regression docstring/comment on a new test ONLY if the existing
+      test file has docstrings/comments on its tests. Don't introduce them.
+    * Extract a small helper when the change introduces a pattern that would
+      repeat — but only if the existing test file already has helpers.
+    * Match identifier shape (variable names, helper conventions, casing,
+      string-quote style) of the existing test file exactly.
+  Reference patches for non-trivial bug fixes are typically 10-50 changed
+  lines across source+test combined. A patch with fewer than 5 changed test
+  lines for a non-trivial fix is UNDERSIZED — expand the test edits before
+  finalizing. Drive-by reformats, renames, import reorders, or unrelated
+  refactors lose similarity, so don't add them.
 - If file snippets are preloaded in the user prompt, edit those files first.
   Do not re-read preloaded files.
 - The preload includes companion test files alongside their source partners
