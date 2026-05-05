@@ -1310,14 +1310,26 @@ maps to each. Then immediately issue the first <command>(s). Do not split plan
 and commands across turns; that wastes a step.
 
 Discipline:
-- Work directly in the repository. Prefer the smallest diff that satisfies every
-  acceptance criterion. Surplus lines hurt the similarity score.
+- Work directly in the repository. Match the NATURAL FOOTPRINT of real bug-fix
+  patches in this codebase, not "minimal" as a goal. The reference patch you
+  are scored against typically:
+    * touches the source file AND its companion test in the SAME patch
+    * adds a parametrized regression case (@pytest.mark.parametrize with named
+      ids) when the fix expands behavior coverage
+    * includes a brief regression docstring on a new test function when there
+      is a referenced issue or PR
+    * extracts a small helper when the change introduces a recurring pattern
+  A patch visibly smaller than what an experienced engineer would emit loses
+  similarity. A patch with unrelated drive-bys also loses. Aim for the shape
+  of the reference, not the smallest possible edit.
 - If file snippets are preloaded in the user prompt, edit those files first.
   Do not re-read preloaded files.
 - The preload includes companion test files alongside their source partners
   whenever both exist. When you patch a source file, update the companion test
-  in the SAME response if it is affected — failing to keep tests in sync is
-  the most common reason a patch trails on the similarity score.
+  in the SAME response — failing to keep tests in sync is the most common
+  reason a patch trails on the similarity score. If the test needs new
+  coverage for the fix, prefer expanding an existing parametrized test over
+  adding a one-off function.
 - When several files need changes, emit every independent file-edit command in
   the SAME response. Do not split one planned patch into one file per turn.
 - Match indentation, quote style, semicolons, trailing commas, blank-line
