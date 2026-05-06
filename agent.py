@@ -1329,21 +1329,6 @@ def _augment_with_test_partners(files: List[str], tracked: set) -> List[str]:
     return augmented
 
 
-def _patch_changed_file_paths(patch: str) -> List[str]:
-    """Extract file paths changed by the patch (post-image, b/PATH form)."""
-    out: List[str] = []
-    for line in patch.splitlines():
-        if line.startswith("diff --git "):
-            parts = line.split()
-            if len(parts) >= 4:
-                bpath = parts[3]
-                if bpath.startswith("b/"):
-                    bpath = bpath[2:]
-                if bpath not in out:
-                    out.append(bpath)
-    return out
-
-
 def _detect_missing_imports_py(repo: Path, file_path: str) -> List[str]:
     """v22 edge: AST-detect Python identifiers used but not imported / defined.
     Catches the recurring 'Challenger lacks X import' / 'NameError on Y' losses
@@ -1423,12 +1408,86 @@ def _detect_missing_imports_py(repo: Path, file_path: str) -> List[str]:
 def _patch_missing_imports(patch: str, repo: Path) -> List[Tuple[str, List[str]]]:
     """Per-file missing-import scan across the patch (Python only)."""
     out: List[Tuple[str, List[str]]] = []
-    for fp in _patch_changed_file_paths(patch):
+    for fp in _patch_changed_files(patch):
         if fp.endswith(".py"):
             missing = _detect_missing_imports_py(repo, fp)
             if missing:
                 out.append((fp, missing))
     return out
+
+
+_TEST_RUN_TIMEOUT_SECONDS = 30
+
+
+def _companion_test_command(test_path: str) -> Optional[str]:
+    """v23 edge: pick a runnable test command for a companion test path. Used
+    by the test-fix turn that actually RUNS the tests after patching, rather
+    than just checking syntax. Catches the failure mode where the model's
+    patch breaks an existing test (a real-time correctness signal).
+
+    For Python: require pytest binary to be on PATH (avoids false positives
+    from systems with python but no pytest distribution). For TypeScript /
+    JavaScript: prefer npx jest. For Go: go test in the file's directory.
+    Returns None when no usable runner is available."""
+    suffix = Path(test_path).suffix.lower()
+    quoted = _shell_quote(test_path)
+    if suffix == ".py" and _has_executable("pytest"):
+        return f"pytest {quoted} -x -q --no-header --disable-warnings"
+    if suffix in {".ts", ".tsx", ".js", ".jsx"} and _has_executable("npx"):
+        return f"npx --no-install jest {quoted} --runInBand --passWithNoTests"
+    if suffix == ".go" and _has_executable("go"):
+        directory = str(Path(test_path).parent) or "."
+        return f"go test -count 1 -timeout 25s ./{directory}"
+    return None
+
+
+def _has_test_failure_markers(observation: str) -> bool:
+    """String-fallback for runners that report failures without a non-zero
+    exit code. Covers pytest plugins / custom harnesses with quirks."""
+    lower = observation.lower()
+    bad = (
+        "traceback",
+        "assertionerror",
+        "syntaxerror",
+        " failed",
+        " failures",
+        " errors ",
+    )
+    return any(marker in lower for marker in bad)
+
+
+def _patch_companion_tests(repo: Path, patch: str) -> List[Tuple[str, str]]:
+    """Pair each source file in the patch with its companion test path and
+    a runnable command. Source files whose test partner isn't tracked, or
+    whose language has no runner available, are silently skipped."""
+    tracked = set(_tracked_files(repo))
+    if not tracked:
+        return []
+    pairs: List[Tuple[str, str]] = []
+    seen_partners: set = set()
+    for source_path in _patch_changed_files(patch):
+        partner = _find_test_partner(source_path, tracked)
+        if partner is None or partner in seen_partners:
+            continue
+        command = _companion_test_command(partner)
+        if command is None:
+            continue
+        seen_partners.add(partner)
+        pairs.append((partner, command))
+    return pairs
+
+
+def _run_companion_tests(repo: Path, patch: str) -> Optional[Tuple[str, str]]:
+    """Run companion tests one by one. Returns (test_path, observation) on the
+    FIRST failure encountered. Returns None when every runnable test passed
+    or nothing was runnable. Each test is bounded by _TEST_RUN_TIMEOUT_SECONDS."""
+    for test_path, command in _patch_companion_tests(repo, patch):
+        result = run_command(command, repo, timeout=_TEST_RUN_TIMEOUT_SECONDS)
+        observation = format_observation(result)
+        if result.exit_code == 0 and not _has_test_failure_markers(observation):
+            continue
+        return test_path, observation
+    return None
 
 
 def _recent_commit_examples(repo: Path) -> str:
@@ -2047,6 +2106,7 @@ def solve(
     polish_turns_used = 0
     self_check_turns_used = 0
     syntax_fix_turns_used = 0
+    test_fix_turns_used = 0
     coverage_nudges_used = 0
     criteria_nudges_used = 0
     missing_import_turns_used = 0
@@ -2082,7 +2142,7 @@ def solve(
             4. self-check — show the diff and ask "did you cover everything?"
         Each refinement runs at most once per cycle.
         """
-        nonlocal polish_turns_used, self_check_turns_used, syntax_fix_turns_used, coverage_nudges_used, criteria_nudges_used, missing_import_turns_used, hail_mary_turns_used
+        nonlocal polish_turns_used, self_check_turns_used, syntax_fix_turns_used, test_fix_turns_used, coverage_nudges_used, criteria_nudges_used, missing_import_turns_used, hail_mary_turns_used
         patch = get_patch(repo)
 
         # v20 edge — close the architectural hole at the empty-patch early
@@ -2121,6 +2181,23 @@ def solve(
                     assistant_text,
                     build_syntax_fix_prompt(syntax_errors),
                     "SYNTAX_FIX_QUEUED:\n  " + "\n  ".join(syntax_errors),
+                )
+                return True
+
+        # v23 edge: companion-test runner. Actually RUN the companion tests
+        # for each touched source file with the right runner (pytest / npx
+        # jest / go test). If any test fails, fire the test-fix refinement
+        # turn with the actual failure tail. This is the one edge V04 has
+        # that v22 lacked — closes the "patch broke an existing test" gap.
+        if test_fix_turns_used < MAX_TEST_FIX_TURNS:
+            failure = _run_companion_tests(repo, patch)
+            if failure is not None:
+                test_path, observation = failure
+                test_fix_turns_used += 1
+                queue_refinement_turn(
+                    assistant_text,
+                    build_test_fix_prompt(test_path, observation),
+                    f"TEST_FIX_QUEUED:\n  {test_path}",
                 )
                 return True
 
