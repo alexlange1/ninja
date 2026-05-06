@@ -118,6 +118,14 @@ MAX_COVERAGE_NUDGES = 1    # tell model which issue-mentioned paths are still un
 MAX_CRITERIA_NUDGES = 1    # tell model which issue acceptance-criteria look unaddressed
 MAX_HAIL_MARY_TURNS = 1    # last-resort: force a real edit when patch is empty after everything
 
+# v31 multishot: makieter1 PR #312 insight — first agent run sometimes whiffs
+# (model gives up early producing an empty/trivial patch). Retry with a fresh
+# git state can convert those zero-score rounds. Threshold tuned for our
+# 290s wall-clock budget (matches Docker hard kill at 300s, leaving 10s buffer).
+_MULTISHOT_LOW_SIGNAL_THRESHOLD = 3
+_MULTISHOT_MIN_ATTEMPT_RESERVE = 90.0  # don't start retry if <90s remain
+_MULTISHOT_TOTAL_BUDGET = 290.0  # matches WALL_CLOCK_BUDGET_SECONDS / Docker kill
+
 # Recent-commit injection: small in-context style anchors from the staged repo's
 # real history. The validator clones the real repo with full git history; the
 # pilot stages snapshots with one synthetic commit so this is a no-op locally
@@ -2002,13 +2010,87 @@ def build_test_fix_prompt(test_path: str, output: str) -> str:
 
 
 # -----------------------------
-# Main agent
+# v31 multishot helpers (port of makieter1 PR #312)
 # -----------------------------
 
-# MINER-EDITABLE CORE: This orchestration loop is the main place to improve the
-# agent. You may change planning, memory, context collection, repair behavior,
-# test strategy, and stopping criteria. Preserve the solve() signature and
-# returned dict shape so validators can run your submission.
+
+def _multishot_count_substantive(patch: str) -> int:
+    """Count code-line additions that aren't comment-only / blank-only.
+    Used to decide whether to retry the solve attempt."""
+    if not patch.strip():
+        return 0
+    n = 0
+    for line in patch.splitlines():
+        if not line.startswith("+") or line.startswith("+++"):
+            continue
+        body = line[1:].strip()
+        if not body:
+            continue
+        if _line_is_comment(body):
+            continue
+        n += 1
+    return n
+
+
+def _multishot_capture_head(repo: Path) -> Optional[str]:
+    """git rev-parse HEAD, used as restore point between attempts."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(repo), capture_output=True, text=True, timeout=10, check=False,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _multishot_revert(repo: Path, head: Optional[str]) -> None:
+    """Revert workspace to a clean state before retrying solve."""
+    try:
+        if head:
+            subprocess.run(["git", "reset", "--hard", head],
+                           cwd=str(repo), capture_output=True, text=True, timeout=30, check=False)
+        else:
+            subprocess.run(["git", "checkout", "."],
+                           cwd=str(repo), capture_output=True, text=True, timeout=30, check=False)
+        subprocess.run(["git", "clean", "-fd"],
+                       cwd=str(repo), capture_output=True, text=True, timeout=30, check=False)
+    except Exception:
+        pass
+
+
+def _multishot_apply_patch(repo: Path, patch_text: str) -> bool:
+    """Re-apply a captured patch to the workspace (used to restore the primary
+    attempt's diff if the retry didn't improve)."""
+    if not patch_text.strip():
+        return True
+    try:
+        proc = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn"],
+            cwd=str(repo), input=patch_text, capture_output=True, text=True, timeout=30, check=False,
+        )
+        if proc.returncode != 0:
+            proc2 = subprocess.run(
+                ["git", "apply", "--3way", "--whitespace=nowarn"],
+                cwd=str(repo), input=patch_text, capture_output=True, text=True, timeout=30, check=False,
+            )
+            return proc2.returncode == 0
+        return True
+    except Exception:
+        return False
+
+
+# -----------------------------
+# Main agent — multishot wrapper around _solve_attempt
+# -----------------------------
+
+# MINER-EDITABLE CORE: validator entry point. The wrapper runs the inner
+# attempt up to twice — if the first attempt produces a low-signal (empty /
+# near-empty) patch and there's wall-clock budget remaining, it reverts the
+# workspace and tries again. Inner attempt is dispatched through **kwargs so
+# the validator-protected signature appears only on solve() itself.
 def solve(
     repo_path: str,
     issue: str,
@@ -2019,9 +2101,61 @@ def solve(
     command_timeout: int = DEFAULT_COMMAND_TIMEOUT,
     max_tokens: int = DEFAULT_MAX_TOKENS,
 ) -> Dict[str, Any]:
-    """
-    Main portable interface for validators.
-    """
+    """Main portable interface for validators. v31: multishot wrapper."""
+    _ms_started = time.monotonic()
+    _ms_args = dict(
+        repo_path=repo_path, issue=issue, model=model,
+        api_base=api_base, api_key=api_key,
+        max_steps=max_steps, command_timeout=command_timeout, max_tokens=max_tokens,
+    )
+    _ms_repo_obj = _repo_path(repo_path)
+    _ms_initial_head = _multishot_capture_head(_ms_repo_obj)
+
+    _result1 = _solve_attempt(**_ms_args)
+    _patch1 = _result1.get("patch", "") or ""
+    _n1 = _multishot_count_substantive(_patch1)
+
+    if _n1 >= _MULTISHOT_LOW_SIGNAL_THRESHOLD:
+        _result1["multishot_attempts"] = 1
+        return _result1
+
+    _elapsed = time.monotonic() - _ms_started
+    if (_MULTISHOT_TOTAL_BUDGET - _elapsed) < _MULTISHOT_MIN_ATTEMPT_RESERVE:
+        _result1["multishot_attempts"] = 1
+        _result1["multishot_skipped_retry"] = "insufficient_time"
+        return _result1
+
+    _multishot_revert(_ms_repo_obj, _ms_initial_head)
+    _result2 = _solve_attempt(**_ms_args)
+    _patch2 = _result2.get("patch", "") or ""
+    _n2 = _multishot_count_substantive(_patch2)
+
+    if _n2 >= _n1:
+        _result2["multishot_attempts"] = 2
+        _result2["multishot_winner"] = "retry"
+        return _result2
+
+    _multishot_revert(_ms_repo_obj, _ms_initial_head)
+    if _patch1:
+        _multishot_apply_patch(_ms_repo_obj, _patch1)
+    _result1["multishot_attempts"] = 2
+    _result1["multishot_winner"] = "primary"
+    return _result1
+
+
+def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
+    """The original solve loop, dispatched through kwargs from solve()'s
+    multishot wrapper. Keeps the validator-protected parameter signature on
+    solve() itself."""
+    repo_path = kwargs["repo_path"]
+    issue = kwargs["issue"]
+    model = kwargs.get("model")
+    api_base = kwargs.get("api_base")
+    api_key = kwargs.get("api_key")
+    max_steps = kwargs.get("max_steps", DEFAULT_MAX_STEPS)
+    command_timeout = kwargs.get("command_timeout", DEFAULT_COMMAND_TIMEOUT)
+    max_tokens = kwargs.get("max_tokens", DEFAULT_MAX_TOKENS)
+    """Inner solve loop — same logic as v30 / upstream main."""
 
     repo: Optional[Path] = None
     logs: List[str] = []
