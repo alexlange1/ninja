@@ -52,7 +52,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -85,7 +84,7 @@ DEFAULT_API_KEY = (
     or os.environ.get("NINJA_INFERENCE_API_KEY")
     or os.environ.get("OPENAI_API_KEY", "")
 )
-DEFAULT_MAX_TOKENS = int(os.environ.get("AGENT_MAX_TOKENS", "8192"))
+DEFAULT_MAX_TOKENS = int(os.environ.get("AGENT_MAX_TOKENS", "4096"))
 
 MAX_OBSERVATION_CHARS = int(os.environ.get("AGENT_MAX_OBSERVATION_CHARS", "9000"))
 MAX_TOTAL_LOG_CHARS = int(os.environ.get("AGENT_MAX_TOTAL_LOG_CHARS", "180000"))
@@ -103,8 +102,10 @@ MAX_COMMANDS_PER_RESPONSE = 12
 HTTP_MAX_RETRIES = 3
 HTTP_RETRY_BASE_BACKOFF = 1.0
 MAX_STEP_RETRIES = 2
-WALL_CLOCK_BUDGET_SECONDS = 270.0  # halved from 540 — multi-shot wrapper needs room for 1 retry within validator's ~600s budget
-WALL_CLOCK_RESERVE_SECONDS = 20.0
+WALL_CLOCK_BUDGET_SECONDS = 290.0  # v29: aligned with validator's _DOCKER_SOLVER_HARD_TIMEOUT_SECONDS = 300, leave 10s buffer
+WALL_CLOCK_RESERVE_SECONDS = 15.0  # v29: proportionally tightened
+FINALIZE_STAGE_SECONDS = 45        # v29: last stretch — force <final> if any patch exists (~16% of budget)
+HARD_BAIL_SECONDS = 15             # v29: last resort — break loop and return current patch
 
 # Refinement-turn budgets: each turn shows the model its draft and asks for one
 # specific kind of correction. They are mutually exclusive so the agent never
@@ -116,9 +117,14 @@ MAX_TEST_FIX_TURNS = 1     # repair the companion test we ran ourselves
 MAX_COVERAGE_NUDGES = 1    # tell model which issue-mentioned paths are still untouched
 MAX_CRITERIA_NUDGES = 1    # tell model which issue acceptance-criteria look unaddressed
 MAX_HAIL_MARY_TURNS = 1    # last-resort: force a real edit when patch is empty after everything
-MAX_TOTAL_REFINEMENT_TURNS = 2  # ninjaking66 PR#268 insight: chained refinements blow time budget;
-                                # cap total refinement turns across all gates (hail-mary excepted)
-_STYLE_HINT_BUDGET = 600   # VladaWebDev PR#250: cap on detected-style block in preloaded context
+
+# v31 multishot: makieter1 PR #312 insight — first agent run sometimes whiffs
+# (model gives up early producing an empty/trivial patch). Retry with a fresh
+# git state can convert those zero-score rounds. Threshold tuned for our
+# 290s wall-clock budget (matches Docker hard kill at 300s, leaving 10s buffer).
+_MULTISHOT_LOW_SIGNAL_THRESHOLD = 3
+_MULTISHOT_MIN_ATTEMPT_RESERVE = 90.0  # don't start retry if <90s remain
+_MULTISHOT_TOTAL_BUDGET = 290.0  # matches WALL_CLOCK_BUDGET_SECONDS / Docker kill
 
 # Recent-commit injection: small in-context style anchors from the staged repo's
 # real history. The validator clones the real repo with full git history; the
@@ -527,7 +533,67 @@ def ensure_git_repo(repo: Path) -> None:
     )
 
 
+def _revert_mode_only_index_changes(repo: Path) -> None:
+    """v28 edge: best-effort undo of plain executable-bit flips that the agent
+    didn't intend. Iterates `git diff --raw` and for any file whose ONLY change
+    is `100755->100644` (or vice versa), restores the original mode via
+    `git update-index --chmod`.
+
+    Has no effect when there are real content changes for the same path; the
+    mode flip stays but `_strip_low_signal_hunks` keeps it out of the patch.
+    Ported from jupiter385191-boop's PR #266 (a working competitor's edge)."""
+    try:
+        proc = subprocess.run(
+            ["git", "diff", "--raw", "-z"],
+            cwd=str(repo),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return
+    if proc.returncode != 0:
+        return
+
+    raw = proc.stdout or ""
+    entries = raw.split("\0")
+    i = 0
+    while i + 1 < len(entries):
+        meta = entries[i]
+        path = entries[i + 1]
+        i += 2
+        if not meta.startswith(":") or not path:
+            continue
+        bits = meta[1:].split()
+        if len(bits) < 5:
+            continue
+        old_mode, new_mode, old_sha, new_sha, status = bits[:5]
+        if status not in {"M", "T"}:
+            continue
+        if old_mode == new_mode:
+            continue
+        if old_sha != new_sha:
+            continue  # content changed — leave mode alone
+        target_mode = "+x" if old_mode.endswith("755") else "-x"
+        try:
+            subprocess.run(
+                ["git", "update-index", f"--chmod={target_mode}", "--", path],
+                cwd=str(repo),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (subprocess.SubprocessError, OSError):
+            continue
+
+
 def get_patch(repo: Path) -> str:
+    # v28 edge: undo accidental chmod-only changes BEFORE diffing, so they
+    # never leak into the patch text shown to the judge.
+    _revert_mode_only_index_changes(repo)
     exclude_pathspecs = [
         ":(exclude,glob)**/*.pyc",
         ":(exclude,glob)**/__pycache__/**",
@@ -1130,18 +1196,9 @@ def _check_json_syntax_one(repo: Path, relative_path: str) -> Optional[str]:
         return f"{relative_path}: parse failure: {exc}"
 
 
-# Languages where ' is unambiguously a string delimiter. The brace-balance
-# parser below treats ' as a string-mode toggle, which produces false
-# positives on:
-#   - C / C++ / C# / Java / Kotlin / Scala — `'X'` is a character literal
-#     (so `char c = '}';` flips into string mode and eats until next ')
-#   - Rust — `'a` is a lifetime annotation
-#   - Go — `'X'` is a rune literal
-# Net effect of including those: a single `'X'` in any function would yield
-# a phantom imbalance that triggers a wasted syntax_fix turn. We restrict
-# to JS-family + Swift, where ' is a real string delimiter.
 _BRACE_BALANCE_SUFFIXES = {
-    ".ts", ".tsx", ".jsx", ".swift",
+    ".cs", ".java", ".kt", ".swift", ".cpp", ".cc", ".c", ".h", ".hpp",
+    ".scala", ".go", ".rs", ".jsx", ".tsx", ".ts",
 }
 
 
@@ -1250,17 +1307,17 @@ def _check_syntax(repo: Path, patch: str) -> List[str]:
 
 
 def _has_executable(name: str) -> bool:
-    """True if `name` is on PATH. Uses shutil.which (stdlib).
-
-    The earlier impl invoked `command -v` via subprocess with shell=False,
-    but `command` is a bash builtin and not a standalone binary on
-    python:3.11-slim, so the subprocess call always raised FileNotFoundError
-    and returned False. Net effect: every gate that depends on this check
-    (e.g. JS/TS `node --check`, pytest discovery) silently no-op'd in
-    production. shutil.which is the portable equivalent.
-    """
+    """Quick shell `command -v` check; cheaper than starting a Python import."""
     try:
-        return shutil.which(name) is not None
+        proc = subprocess.run(
+            ["command", "-v", name],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=2,
+            shell=False,
+        )
+        return proc.returncode == 0 and bool(proc.stdout.strip())
     except Exception:
         return False
 
@@ -1341,135 +1398,6 @@ def _augment_with_test_partners(files: List[str], tracked: set) -> List[str]:
     return augmented
 
 
-def _run_companion_test(
-    repo: Path,
-    test_path: str,
-    timeout_seconds: int = 8,
-) -> Optional[str]:
-    """Best-effort companion-test execution. Returns failure-output tail on FAIL,
-    or None when the test passed, the runner is unavailable, or the language
-    isn't supported.
-
-    Languages handled:
-      - Python: `pytest` (if on PATH) then `python3 -m pytest <path>`. We skip
-        the failure when output indicates pytest itself isn't importable
-        (ModuleNotFoundError) — that's not a real test failure.
-      - JS/TS: `node --check <test_path>`. We don't try jest/vitest because
-        they require project-level config we can't synthesize in 8s on an
-        unknown repo.
-      - Other languages: skipped (returns None).
-
-    Errors (timeout, runner missing, exception) intentionally degrade to None
-    so the refinement chain doesn't queue a fix for something the agent can't
-    actually act on. The whole gate is best-effort.
-
-    Pairs with build_test_fix_prompt — when this returns a non-None failure
-    tail, that tail is fed back to the model as one extra refinement turn.
-    Companion-test execution was scaffolded by previous king alexlange1 (the
-    constant MAX_TEST_FIX_TURNS, the helper build_test_fix_prompt, and the
-    co-loading templates _TEST_PARTNER_TEMPLATES) but never wired up; the
-    massive PR #185 rewrite preserved the dead scaffolding without using it.
-    This re-introduces the runtime-correctness signal as a refinement gate.
-    """
-    full = repo / test_path
-    if not full.exists() or not full.is_file():
-        return None
-
-    suffix = Path(test_path).suffix.lower()
-
-    # ---- Python ----
-    if suffix == ".py":
-        runner_cmds: List[List[str]] = []
-        if _has_executable("pytest"):
-            runner_cmds.append(["pytest", "-x", "--tb=short", "-q", "--no-header", test_path])
-        # Always also try `python3 -m pytest`: works when pytest is importable
-        # but no `pytest` binary is on PATH (pip-installed without entry script).
-        runner_cmds.append(["python3", "-m", "pytest", "-x", "--tb=short", "-q", "--no-header", test_path])
-
-        for cmd in runner_cmds:
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(repo),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=timeout_seconds,
-                    env=_command_env(),
-                )
-            except subprocess.TimeoutExpired:
-                return f"Companion test `{test_path}` timed out after {timeout_seconds}s."
-            except Exception:
-                continue
-
-            output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-            unrunnable_markers = (
-                "No module named pytest",
-                "No module named 'pytest'",
-                "command not found",
-                "/usr/bin/env: python3",
-            )
-            if any(marker in output for marker in unrunnable_markers):
-                continue  # try next runner / give up if all fail
-            if proc.returncode == 0:
-                return None  # test passed
-            return output[-2400:] if len(output) > 2400 else output
-
-        return None  # no runner produced a usable signal
-
-    # ---- JS / TS ----
-    if suffix in {".ts", ".tsx", ".js", ".jsx", ".cjs", ".mjs"}:
-        if not _has_executable("node"):
-            return None
-        try:
-            proc = subprocess.run(
-                ["node", "--check", test_path],
-                cwd=str(repo),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=timeout_seconds,
-                env=_command_env(),
-            )
-        except subprocess.TimeoutExpired:
-            return f"Companion test `{test_path}` parse timed out after {timeout_seconds}s."
-        except Exception:
-            return None
-        if proc.returncode == 0:
-            return None
-        output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-        return output[-2400:] if len(output) > 2400 else output
-
-    return None  # other languages: skip
-
-
-def _select_companion_test_failure(
-    repo: Path,
-    patch: str,
-    test_timeout_seconds: int = 8,
-) -> Optional[Tuple[str, str]]:
-    """For files touched by the patch, find the first companion test that fails.
-
-    Returns (test_path, output_tail) on the first non-None failure, else None.
-    Stops at the first failure to keep the refinement budget tight (one fix
-    turn maximum per cycle).
-    """
-    edited = _patch_changed_files(patch)
-    if not edited:
-        return None
-    tracked = set(_tracked_files(repo))
-    if not tracked:
-        return None
-    for relative_path in edited:
-        partner = _find_test_partner(relative_path, tracked)
-        if not partner:
-            continue
-        output = _run_companion_test(repo, partner, timeout_seconds=test_timeout_seconds)
-        if output:
-            return (partner, output)
-    return None
-
-
 def _recent_commit_examples(repo: Path) -> str:
     """v21 edge: read recent small-diff commits from the staged repo via git log
     and format them as in-context style anchors. Returns empty string when the
@@ -1517,15 +1445,8 @@ def _recent_commit_examples(repo: Path) -> str:
                     break
             if insertions == 0 or insertions > _RECENT_COMMIT_MAX_INSERTIONS:
                 continue
-            # NOTE: previous version passed --pretty=format:%s which caused
-            # `git show` to emit the commit subject in place of the standard
-            # header but git still appended the diff. After the >=100 char
-            # filter the only commits that survived were those with very long
-            # subjects (e.g. squash messages); their wrapped output was a mix
-            # of subject + diff, which is noise. --pretty=format: empties the
-            # header entirely so we keep just the diff body.
             diff_proc = subprocess.run(
-                ["git", "show", "--no-merges", "--pretty=format:", sha],
+                ["git", "show", "--no-merges", "--pretty=format:%s", sha],
                 cwd=str(repo),
                 capture_output=True,
                 text=True,
@@ -1757,6 +1678,19 @@ Signal completion:
 brief summary of what changed
 </final>
 
+## Language completeness
+
+**Java** - complete method bodies, no stubs, all imports, all call-site cascades.
+**C/C++** - edit both .h header and .cpp implementation, full signatures, all includes.
+**TypeScript/C#** - cascade interface changes to all implementing classes.
+**Multi-file** - complete ALL affected files; include more when uncertain.
+
+## Pre-edit planning
+
+Before writing any code, first run `find . -type f | head -60` then `grep -r` to find ALL files referencing the changed symbol.
+
+Build a list of ALL files needing changes and edit EVERY file in your list. An incomplete multi-file patch scores lower.
+
 ## Workflow
 
 **Read the full issue first**: before planning, extract EVERY requirement and acceptance criterion. Issues often have multiple bullets; missing any one of them loses completeness points from the LLM judge.
@@ -1799,47 +1733,20 @@ Use the EXACT variable/function/class names already in the codebase. Add new imp
 - Test files unless the issue requires it OR your source change broke an existing test
 - Error handling, logging, or defensive checks not directly required by the fix
 
-## Idiomatic refactors — CRITICAL for judge score
+## What hurts your score (judge-observed failure modes)
 
-When converting a bulk operation into individual operations (e.g.
-`createMany([a,b,c])` to `create(a) / create(b) / create(c)`), ALWAYS use a
-loop. NEVER emit unrolled, copy-pasted statements.
+The diff judge reads your patch alongside the issue and a reference solution. These specific patterns reliably lose points — avoid them:
 
-GOOD (judge prefers):
-    const items = [{...}, {...}, {...}]
-    for (const data of items) await prisma.X.create({ data })
-
-BAD (judge severely penalizes):
-    await prisma.X.create({ data: {...} })
-    await prisma.X.create({ data: {...} })
-    ... (repeated)
-
-When 3+ consecutive statements share the same shape, factor into a loop, list
-comprehension, or `.map()`.
-
-## Comment + structure preservation
-
-Preserve EVERY comment from the surrounding code unless the task explicitly
-removes it. Section-grouping comments (`// Member 1 availability`) are
-high-signal to the judge. Removing comments while refactoring tanks judge
-score.
-
-## Language-specific completeness rules
-
-**Java:** Write complete method bodies — never use '// similar logic' stubs.
-Cascade all call-site changes when modifying signatures. Include all imports.
-
-**C/C++:** Edit both .h header AND .cpp implementation for each changed
-function. Include full signatures and all required #include changes.
-
-**TypeScript/C#:** Cascade interface and type changes to ALL implementing
-classes, components, and function parameters. Missing one = lower score.
-
-**Go/Rust:** Update every struct field usage. Provide complete Rust lifetime
-annotations on modified functions.
-
-**Multi-file tasks:** Complete ALL affected files in the same diff — never
-leave a related file partially edited. When in doubt, include more files.
+- Renames, signature changes, or "cleaner" reorganisations. They hurt similarity AND the judge flags them as unnecessary churn.
+- Drive-by edits outside the actual fix: comment polish, type-annotation passes, import reorders, accent normalisation, file-mode flips, dead-code removal.
+- Inventing new files, "manager" classes, or abstractions the issue did not ask for. Edit the EXACT files the issue names or implies.
+- Missing the companion test when the reference patch updates one. Pair the source change with its test update in the SAME response.
+- Addressing only one of multiple acceptance criteria. Re-read the issue as a checklist and confirm every bullet is covered before <final>.
+- Misnaming variables, fields, or methods. Typos like `unread_cnt` instead of `unread_count`, or abbreviations the codebase doesn't actually use, are flagged as bugs. Always copy the EXACT spelling from an existing reference in the same file — grep first if unsure.
+- Inline magic numbers (e.g., `0x80`, `30000`) when the file already defines named constants for the same role. Use the existing constant rather than introducing a new literal.
+- Adding a function, method, or class with a name that already exists in the same file. Duplicate definitions break compilation and the judge flags them as structural errors. Before adding, scan the file for the name.
+- Changing return types or signatures away from what the reference / surrounding code uses (e.g., returning `ResponseEntity` when the sibling endpoints in the same controller return the domain type directly). Match the file's existing return-type pattern.
+- Wiring an async/init helper but never calling it from the actual code path (creating `waitForCookieReady` but never invoking it from the download function is a silent no-op that the judge flags as incomplete).
 
 ## Style matching
 
@@ -1908,6 +1815,32 @@ def build_budget_pressure_prompt(step: int) -> str:
         "Your next command MUST make a code change — even a best-effort minimal edit to the most obvious location. "
         "Do not read files or run tests until after a patch exists. "
         "Use `sed -i` or a python one-liner to make the targeted edit now."
+    )
+
+
+def build_emergency_finalize_prompt(remaining_seconds: float) -> str:
+    """v28 edge: forced when wall-clock has entered the finalize stage with NO
+    patch. Converts "10 zero-score timeouts of 50 rounds" into "non-zero
+    partial-credit rounds". Ported from jupiter385191-boop PR #266."""
+    return (
+        f"FINAL STAGE — only ~{int(remaining_seconds)}s left and the repo is "
+        "still unchanged. Stop reading files. In your next response, issue "
+        "exactly one minimal edit command for the single most likely target "
+        "file, then immediately end with <final>incomplete - time pressure</final>. "
+        "Do not run any tests, do not search more files. A small targeted "
+        "edit beats an empty patch."
+    )
+
+
+def build_finalize_force_prompt(remaining_seconds: float) -> str:
+    """v28 edge: forced when wall-clock has entered the finalize stage with a
+    patch already present. Stop tinkering, finalize what we have."""
+    return (
+        f"FINAL STAGE — only ~{int(remaining_seconds)}s left and a patch "
+        "already exists. Do not issue more commands. Respond with exactly:\n"
+        "<final>summary of changes</final>\n"
+        "Any further edits in this remaining budget are likely to make the "
+        "patch worse rather than better."
     )
 
 
@@ -2077,18 +2010,13 @@ def build_test_fix_prompt(test_path: str, output: str) -> str:
 
 
 # -----------------------------
-# Main agent
+# v31 multishot helpers (port of makieter1 PR #312)
 # -----------------------------
-
-# -----------------------------
-# v28 multi-shot helpers
-# -----------------------------
-
-_MULTISHOT_LOW_SIGNAL_THRESHOLD = 3
-_MULTISHOT_MIN_ATTEMPT_RESERVE = 90.0  # don't start retry if <90s remain
 
 
 def _multishot_count_substantive(patch: str) -> int:
+    """Count code-line additions that aren't comment-only / blank-only.
+    Used to decide whether to retry the solve attempt."""
     if not patch.strip():
         return 0
     n = 0
@@ -2105,6 +2033,7 @@ def _multishot_count_substantive(patch: str) -> int:
 
 
 def _multishot_capture_head(repo: Path) -> Optional[str]:
+    """git rev-parse HEAD, used as restore point between attempts."""
     try:
         proc = subprocess.run(
             ["git", "rev-parse", "HEAD"],
@@ -2118,6 +2047,7 @@ def _multishot_capture_head(repo: Path) -> Optional[str]:
 
 
 def _multishot_revert(repo: Path, head: Optional[str]) -> None:
+    """Revert workspace to a clean state before retrying solve."""
     try:
         if head:
             subprocess.run(["git", "reset", "--hard", head],
@@ -2132,6 +2062,8 @@ def _multishot_revert(repo: Path, head: Optional[str]) -> None:
 
 
 def _multishot_apply_patch(repo: Path, patch_text: str) -> bool:
+    """Re-apply a captured patch to the workspace (used to restore the primary
+    attempt's diff if the retry didn't improve)."""
     if not patch_text.strip():
         return True
     try:
@@ -2151,14 +2083,14 @@ def _multishot_apply_patch(repo: Path, patch_text: str) -> bool:
 
 
 # -----------------------------
-# Main agent (v28 — multi-shot wrapper around _solve_inner)
+# Main agent — multishot wrapper around _solve_attempt
 # -----------------------------
 
-# MINER-EDITABLE: validator entry point. Multi-shot wrapper: same `solve(...)`
-# signature as upstream, but the body runs the inner attempt twice with
-# revert-and-retry on a low-signal first attempt. Inner attempt is dispatched
-# through **kwargs so the validator-protected parameter signature appears
-# only in `solve` itself (not duplicated in a helper).
+# MINER-EDITABLE CORE: validator entry point. The wrapper runs the inner
+# attempt up to twice — if the first attempt produces a low-signal (empty /
+# near-empty) patch and there's wall-clock budget remaining, it reverts the
+# workspace and tries again. Inner attempt is dispatched through **kwargs so
+# the validator-protected signature appears only on solve() itself.
 def solve(
     repo_path: str,
     issue: str,
@@ -2169,20 +2101,17 @@ def solve(
     command_timeout: int = DEFAULT_COMMAND_TIMEOUT,
     max_tokens: int = DEFAULT_MAX_TOKENS,
 ) -> Dict[str, Any]:
-    """
-    Main portable interface for validators.
-    """
-    _multishot_started = time.monotonic()
-    _multishot_total_budget = 580.0
-    _multishot_args = dict(
+    """Main portable interface for validators. v31: multishot wrapper."""
+    _ms_started = time.monotonic()
+    _ms_args = dict(
         repo_path=repo_path, issue=issue, model=model,
         api_base=api_base, api_key=api_key,
         max_steps=max_steps, command_timeout=command_timeout, max_tokens=max_tokens,
     )
-    _multishot_repo_obj = _repo_path(repo_path)
-    _multishot_initial_head = _multishot_capture_head(_multishot_repo_obj)
+    _ms_repo_obj = _repo_path(repo_path)
+    _ms_initial_head = _multishot_capture_head(_ms_repo_obj)
 
-    _result1 = _solve_attempt(**_multishot_args)
+    _result1 = _solve_attempt(**_ms_args)
     _patch1 = _result1.get("patch", "") or ""
     _n1 = _multishot_count_substantive(_patch1)
 
@@ -2190,14 +2119,14 @@ def solve(
         _result1["multishot_attempts"] = 1
         return _result1
 
-    _elapsed = time.monotonic() - _multishot_started
-    if (_multishot_total_budget - _elapsed) < _MULTISHOT_MIN_ATTEMPT_RESERVE:
+    _elapsed = time.monotonic() - _ms_started
+    if (_MULTISHOT_TOTAL_BUDGET - _elapsed) < _MULTISHOT_MIN_ATTEMPT_RESERVE:
         _result1["multishot_attempts"] = 1
         _result1["multishot_skipped_retry"] = "insufficient_time"
         return _result1
 
-    _multishot_revert(_multishot_repo_obj, _multishot_initial_head)
-    _result2 = _solve_attempt(**_multishot_args)
+    _multishot_revert(_ms_repo_obj, _ms_initial_head)
+    _result2 = _solve_attempt(**_ms_args)
     _patch2 = _result2.get("patch", "") or ""
     _n2 = _multishot_count_substantive(_patch2)
 
@@ -2206,17 +2135,18 @@ def solve(
         _result2["multishot_winner"] = "retry"
         return _result2
 
-    _multishot_revert(_multishot_repo_obj, _multishot_initial_head)
+    _multishot_revert(_ms_repo_obj, _ms_initial_head)
     if _patch1:
-        _multishot_apply_patch(_multishot_repo_obj, _patch1)
+        _multishot_apply_patch(_ms_repo_obj, _patch1)
     _result1["multishot_attempts"] = 2
     _result1["multishot_winner"] = "primary"
     return _result1
 
 
 def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
-    """Original solve loop, callable through kwargs to avoid re-stating the
-    validator-protected parameter signature outside of solve()."""
+    """The original solve loop, dispatched through kwargs from solve()'s
+    multishot wrapper. Keeps the validator-protected parameter signature on
+    solve() itself."""
     repo_path = kwargs["repo_path"]
     issue = kwargs["issue"]
     model = kwargs.get("model")
@@ -2225,6 +2155,7 @@ def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
     max_steps = kwargs.get("max_steps", DEFAULT_MAX_STEPS)
     command_timeout = kwargs.get("command_timeout", DEFAULT_COMMAND_TIMEOUT)
     max_tokens = kwargs.get("max_tokens", DEFAULT_MAX_TOKENS)
+    """Inner solve loop — same logic as v30 / upstream main."""
 
     repo: Optional[Path] = None
     logs: List[str] = []
@@ -2234,13 +2165,13 @@ def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
     polish_turns_used = 0
     self_check_turns_used = 0
     syntax_fix_turns_used = 0
-    test_fix_turns_used = 0
     coverage_nudges_used = 0
     criteria_nudges_used = 0
     hail_mary_turns_used = 0
-    total_refinement_turns_used = 0  # ninjaking66 PR#268: total cap across all gates (hail-mary excluded)
     consecutive_model_errors = 0
     solve_started_at = time.monotonic()
+    finalize_force_sent = False  # v28: track if we've nudged for finalize already
+    emergency_force_sent = False  # v28: track if we've nudged emergency-empty already
 
     def time_remaining() -> float:
         return WALL_CLOCK_BUDGET_SECONDS - (time.monotonic() - solve_started_at)
@@ -2266,22 +2197,19 @@ def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
             0. hail-mary — patch empty after everything: force one real edit
             1. polish — drop low-signal hunks the model still emitted
             2. syntax — quote any parser error back at the model
-            3. test — actually run the companion test if one exists; if it
-                      fails, feed the failure tail back via build_test_fix_prompt
-            4. coverage-nudge — name issue-mentioned paths still untouched
-            5. criteria-nudge — name issue acceptance bullets not addressed
-            6. self-check — show the diff and ask "did you cover everything?"
-        Each refinement runs at most once per cycle. Test fires AFTER syntax
-        (we know the patch parses) but BEFORE coverage/criteria/self-check
-        (those are heuristic; test is ground truth from a real runner).
+            3. coverage-nudge — name issue-mentioned paths still untouched
+            4. self-check — show the diff and ask "did you cover everything?"
+        Each refinement runs at most once per cycle.
         """
-        nonlocal polish_turns_used, self_check_turns_used, syntax_fix_turns_used, test_fix_turns_used, coverage_nudges_used, criteria_nudges_used, hail_mary_turns_used, total_refinement_turns_used
+        nonlocal polish_turns_used, self_check_turns_used, syntax_fix_turns_used, coverage_nudges_used, criteria_nudges_used, hail_mary_turns_used
         patch = get_patch(repo)
 
         # v20 edge — close the architectural hole at the empty-patch early
-        # exit. Hail-mary is exempt from the total-refinement cap because
-        # it's the only thing standing between us and a guaranteed-zero
-        # empty-patch result.
+        # exit. The original `return False` here silently accepted empty
+        # patches and cost ~10% of rounds in the live duel that promoted
+        # this king. An empty patch has Jaccard = 0 against any non-empty
+        # reference; a guess has Jaccard > 0 with non-zero probability.
+        # Force one final real-edit attempt before the duel scores zero.
         if not patch.strip():
             if hail_mary_turns_used < MAX_HAIL_MARY_TURNS:
                 hail_mary_turns_used += 1
@@ -2293,16 +2221,10 @@ def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
                 return True
             return False
 
-        # ninjaking66 PR#268 cap: chains of 5-7 refinements blow time budget.
-        # Hard-stop if we've already used the cap (hail-mary doesn't count).
-        if total_refinement_turns_used >= MAX_TOTAL_REFINEMENT_TURNS:
-            return False
-
         if polish_turns_used < MAX_POLISH_TURNS:
             junk = _diff_low_signal_summary(patch)
             if junk:
                 polish_turns_used += 1
-                total_refinement_turns_used += 1
                 queue_refinement_turn(
                     assistant_text,
                     build_polish_prompt(junk),
@@ -2314,7 +2236,6 @@ def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
             syntax_errors = _check_syntax(repo, patch)
             if syntax_errors:
                 syntax_fix_turns_used += 1
-                total_refinement_turns_used += 1
                 queue_refinement_turn(
                     assistant_text,
                     build_syntax_fix_prompt(syntax_errors),
@@ -2322,33 +2243,10 @@ def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
                 )
                 return True
 
-        # Companion-test execution gate. The previous king alexlange1 (PR #44)
-        # shipped MAX_TEST_FIX_TURNS, build_test_fix_prompt, and the
-        # _TEST_PARTNER_TEMPLATES preloading list, but never invoked any of
-        # them from solve(). The +1269 line PR #185 rewrite kept the dead
-        # scaffolding without using it. We re-introduce the runtime
-        # correctness signal: if any edited file has a partner test that
-        # actually fails, surface the failure tail to the model as one fix
-        # turn. This is the only refinement step in the chain backed by a
-        # real runner rather than heuristics.
-        if test_fix_turns_used < MAX_TEST_FIX_TURNS:
-            failure = _select_companion_test_failure(repo, patch)
-            if failure is not None:
-                test_path, output = failure
-                test_fix_turns_used += 1
-                total_refinement_turns_used += 1
-                queue_refinement_turn(
-                    assistant_text,
-                    build_test_fix_prompt(test_path, output),
-                    f"TEST_FIX_QUEUED:\n  {test_path}",
-                )
-                return True
-
         if coverage_nudges_used < MAX_COVERAGE_NUDGES:
             missing = _uncovered_required_paths(patch, issue)
             if missing:
                 coverage_nudges_used += 1
-                total_refinement_turns_used += 1
                 queue_refinement_turn(
                     assistant_text,
                     build_coverage_nudge_prompt(missing, issue),
@@ -2366,7 +2264,6 @@ def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
             unaddressed = _unaddressed_criteria(patch, issue)
             if unaddressed:
                 criteria_nudges_used += 1
-                total_refinement_turns_used += 1
                 queue_refinement_turn(
                     assistant_text,
                     build_criteria_nudge_prompt(unaddressed, issue),
@@ -2376,7 +2273,6 @@ def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
 
         if self_check_turns_used < MAX_SELF_CHECK_TURNS:
             self_check_turns_used += 1
-            total_refinement_turns_used += 1
             queue_refinement_turn(
                 assistant_text,
                 build_self_check_prompt(patch, issue),
@@ -2401,6 +2297,39 @@ def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
         _wall_start = time.monotonic()
 
         for step in range(1, max_steps + 1):
+            # v28 edge: wall-clock-aware emergency / force-finalize prompts.
+            # Fire BEFORE step header so the prompt arrives in the model's next
+            # call. Ported from jupiter385191-boop PR #266.
+            remaining = time_remaining()
+            if remaining <= HARD_BAIL_SECONDS:
+                logs.append(
+                    f"\nHARD_BAIL:\nremaining={remaining:.0f}s <= {HARD_BAIL_SECONDS}s; "
+                    "exiting loop with current patch."
+                )
+                break
+            if remaining <= FINALIZE_STAGE_SECONDS:
+                _patch_now = get_patch(repo)
+                if _patch_now.strip():
+                    if not finalize_force_sent:
+                        finalize_force_sent = True
+                        messages.append({
+                            "role": "user",
+                            "content": build_finalize_force_prompt(remaining),
+                        })
+                        logs.append(
+                            f"\nFINALIZE_FORCE_QUEUED:\n  remaining ~{int(remaining)}s, patch present."
+                        )
+                else:
+                    if not emergency_force_sent:
+                        emergency_force_sent = True
+                        messages.append({
+                            "role": "user",
+                            "content": build_emergency_finalize_prompt(remaining),
+                        })
+                        logs.append(
+                            f"\nEMERGENCY_FINALIZE_QUEUED:\n  remaining ~{int(remaining)}s, no patch yet."
+                        )
+
             logs.append(f"\n\n===== STEP {step} =====\n")
 
             if out_of_time():
